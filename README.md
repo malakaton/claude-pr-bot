@@ -109,7 +109,7 @@ Varios `@claude --review` seguidos en la misma PR se encadenan: el siguiente se 
 Claude responde en el hilo con uno de estos mensajes:
 
 - ✅ aplicado, con el enlace al commit
-- 📝 aplicado sin commit, para que lo revises en tu IDE
+- 📝 aplicado sin commit, para que lo revises en tu IDE. Cuando haces commit y push, el bot edita ese comentario a ✅ con el enlace al commit (y resuelve el hilo si `resolve_threads`); si lo descartas con rollback, pasa a ↩️
 - ℹ️ sin cambios o le falta información
 - 💬 respuesta a una pregunta (`--ask`)
 - ❌ error (también si una ejecución se interrumpió, p. ej. al apagar el equipo)

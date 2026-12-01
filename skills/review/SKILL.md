@@ -9,7 +9,7 @@ Con `@claude --review` el bot deja los cambios **sin commit**:
 - en la copia local del usuario, si estaba en la rama de la PR y limpia, o
 - en un worktree `<repo>/.claude-review/pr<id>-c<cid>/` visible en el IDE (pestaña Commit en JetBrains, Source Control en VS Code). Su rama tiene como upstream `origin/<rama-PR>`.
 
-El usuario aprueba haciendo commit + push desde el IDE, o descarta con rollback. El bot da por resueltos (y limpia) los worktrees y entregas locales en el siguiente poll.
+El usuario aprueba haciendo commit + push desde el IDE, o descarta con rollback. El bot da por resueltos (y limpia) los worktrees y entregas locales en el siguiente poll, y edita su comentario 📝 de la PR a ✅ (con enlace al commit) o ↩️ (descartado).
 
 1. `pr-autofix pending` lista los fixes sin resolver: worktrees y entregas en la copia local (marcadas `[copia local]`, con el repo y los ficheros tocados). Si `$ARGUMENTS` contiene un id de comentario, céntrate solo en ese. Si `pending` no lista nada pero el usuario dice que hay cambios (entregas anteriores a 0.5.2), usa `git status` y `git diff HEAD` en el repo de la PR.
 2. Para cada uno:

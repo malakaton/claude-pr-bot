@@ -153,6 +153,25 @@ def reply(repo, pr_id, parent_id, text, dry=False):
     return c.get("id")
 
 
+def get_comment(repo, pr_id, comment_id):
+    return api("GET", pr_path(repo, pr_id) + "/comments/%s" % comment_id)
+
+
+def raw_of(c):
+    return (c.get("content") or {}).get("raw") or ""
+
+
+def edit_comment(repo, pr_id, comment_id, text):
+    """Reescribe un comentario propio. Nunca hace fallar el poll: devuelve True si se editó."""
+    content = re.sub(re.escape(CFG["trigger"]), "`claude`", text, flags=re.I)
+    try:
+        api("PUT", pr_path(repo, pr_id) + "/comments/%s" % comment_id, {"content": {"raw": content}})
+        return True
+    except Exception as e:
+        log("No se pudo editar el comentario #%s: %s" % (comment_id, e))
+        return False
+
+
 def resolve_thread(repo, pr_id, comment_id):
     try:
         api("POST", pr_path(repo, pr_id) + "/comments/%s/resolve" % comment_id)
@@ -820,7 +839,7 @@ def process(state, repo, pr, c, dry):
             # sin commit ni push: se entrega para revisarlo en el IDE
             deliver_review(state, cid, entry, repo_path, wt, chained, base, extra, body)
             if batch:
-                reply_items(state, entry, items, res_items, "\n\n(cambios sin commit, pendientes de revisión)")
+                reply_items(state, entry, items, res_items, REVIEW_SUFFIX)
             return
 
         commit(wt, entry, cid)
@@ -965,14 +984,65 @@ def deliver_review(state, cid, e, repo_path, wt, chained=None, base=False, extra
                 os.path.relpath(new_wt, repo_path), os.path.basename(new_wt))
             if base:
                 note = "\n\n⚠️ Incluye también tus cambios locales sin commit, que se usaron como base."
+    e["review_body"] = "%s%s" % (e.get("summary", "") if body is None else body, extra)
     save_state(state)
     e["reply_id"] = reply(e["repo"], e["pr"], cid, "📝 Cambios aplicados **sin commit** en %s. Revísalos, retoca lo que "
                           "quieras y haz commit y push (o rollback para descartarlos).%s\n\nMensaje de commit sugerido: "
-                          "`%s`\n\n%s%s" % (where, note, e.get("commit_message", ""),
-                                                 e.get("summary", "") if body is None else body, extra))
+                          "`%s`\n\n%s" % (where, note, e.get("commit_message", ""), e["review_body"]))
     save_state(state)
     notify("Fix listo para revisar", "%s PR#%s\n%s" % (e["repo"], e["pr"], e.get("commit_message", "")))
     log("Entregado c%s -> %s" % (cid, e["delivered"]))
+
+
+REVIEW_SUFFIX = "\n\n(cambios sin commit, pendientes de revisión)"
+REVIEW_HEAD_RE = re.compile(r"^📝.*?Mensaje de commit sugerido: `[^`\n]*`\s*", re.S)
+
+
+def mark_review_resolved(state, cid, e, sha):
+    """Reescribe el comentario 📝 de una entrega --review ya resuelta: ✅ con enlace al commit si se subió, ↩️ si se
+    descartó. En lote, también las respuestas de cada hilo. Si se subió y resolve_threads, resuelve los hilos."""
+    if e.get("reply_updated"):
+        return
+    repo, pr_id = e["repo"], e["pr"]
+    link = "[`%s`](%s)" % (sha[:10], commit_url(repo, sha)) if sha else ""
+    head = "✅ Cambios subidos en %s" % link if sha else "↩️ Cambios descartados (rollback): no se han subido."
+    resolve = sha and CFG.get("resolve_threads", False)
+    try:
+        if e.get("reply_id"):
+            body = e.get("review_body")
+            if body is None:  # entregas anteriores a guardar review_body: quitar la cabecera 📝 del comentario
+                raw = raw_of(get_comment(repo, pr_id, e["reply_id"]))
+                body = REVIEW_HEAD_RE.sub("", raw, count=1) if raw.startswith("📝") else None
+            if body is not None:
+                edit_comment(repo, pr_id, e["reply_id"], ("%s\n\n%s" % (head, body)).strip())
+        for rid in e.get("item_reply_ids") or []:
+            if not rid:
+                continue
+            c = get_comment(repo, pr_id, rid)
+            raw = raw_of(c)
+            if REVIEW_SUFFIX not in raw:
+                continue
+            fixed = raw.startswith(ICONS["fixed"])
+            if sha:
+                new = raw.replace(REVIEW_SUFFIX, "\n\n(subido en %s)" % link)
+            else:
+                new = raw.replace(REVIEW_SUFFIX, "\n\n(descartado, no se ha subido)")
+                if fixed:
+                    new = "↩️" + new[len(ICONS["fixed"]):]
+            edit_comment(repo, pr_id, rid, new)
+            if resolve and fixed and c.get("parent"):
+                resolve_thread(repo, pr_id, c["parent"]["id"])
+        if resolve and not e.get("batch"):
+            comments = pr_comments(repo, pr_id)
+            chain = thread(comments, comments.get(int(cid)) or {})
+            if len(chain) > 1 and not chain[0].get("resolution"):
+                resolve_thread(repo, pr_id, chain[0]["id"])
+    except Exception as ex:
+        log("ERROR actualizando la respuesta de c%s: %s" % (cid, ex))
+        return
+    e["reply_updated"] = True
+    save_state(state)
+    log("Respuesta de c%s actualizada: %s" % (cid, "subido %s" % sha[:10] if sha else "descartado"))
 
 
 def local_pending_files(e):
@@ -1005,6 +1075,8 @@ def cleanup_local_review(state, cid, e):
         e["commit"] = sha
     save_state(state)
     log("Entrega local resuelta: c%s%s" % (cid, " (push)" if sha else ""))
+    if dirty is not None:  # si cambió de rama no sabemos si fue push o rollback: no tocar el comentario
+        mark_review_resolved(state, cid, e, sha)
     if sha:
         slack_notify(state, e, sha)
 
@@ -1034,12 +1106,15 @@ def cleanup_review_worktrees(state):
                 head = sh(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
                 pushed[wt] = head if e.get("base_sha") and head != e["base_sha"] else None
                 remove_worktree(repo_path, wt, e.get("local_branch"))
+            known = wt in pushed  # si el worktree desapareció por otra vía, no sabemos si se subió
             ide_unregister(repo_path, wt)
             e["status"] = "done"
             if pushed.get(wt):
                 e["commit"] = pushed[wt]
             save_state(state)
             log("Worktree de revisión resuelto y eliminado: c%s%s" % (cid, " (push)" if pushed.get(wt) else ""))
+            if known:
+                mark_review_resolved(state, cid, e, pushed[wt])
             if pushed.get(wt):
                 slack_notify(state, e, pushed[wt])
         except Exception as ex:
